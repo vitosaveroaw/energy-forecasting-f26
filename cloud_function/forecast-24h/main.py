@@ -60,6 +60,7 @@ LOAD_KEY = f"{ENERGY_PREFIX}/datasets/ct_load_5min_hourly_master.csv"
 LATEST_KEY = f"{ENERGY_PREFIX}/forecasts/latest.csv"
 HISTORY_PREFIX = f"{ENERGY_PREFIX}/forecasts/history"
 MASTER_KEY = f"{ENERGY_PREFIX}/datasets/forecasts_master.csv"
+ISO_KEY = f"{ENERGY_PREFIX}/datasets/isone_ct_forecast_master.csv"      # ISO New England's own forecast, scraped at :15
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 
@@ -245,6 +246,24 @@ def pooled_range(bucket, card, targets, load, nws_weather, now):
             "runs_per_hour_min": int(min(runs_per_hour)), "runs_per_hour_max": int(max(runs_per_hour))}
     return low, expected, high, info
 
+def iso_blend(bucket, weight, targets, now, low, expected, high):
+    """Final project: move the expected value toward ISO New England's newest forecast for each hour, and slide the
+    range by the same amount (its width stays). weight 0 = your model alone, 1 = ISO's number. An hour with no ISO
+    forecast keeps your own numbers."""
+    low, expected, high = (np.asarray(v, dtype=float) for v in (low, expected, high))
+    iso = read_csv(bucket, ISO_KEY)
+    if iso is None or len(iso) == 0:
+        return low, expected, high, {"iso_hours_blended": 0}
+    iso["issued_at_utc"] = pd.to_datetime(iso["issued_at_utc"], utc=True)
+    iso["target_hour_utc"] = pd.to_datetime(iso["target_hour_utc"], utc=True)
+    iso = iso[iso["issued_at_utc"] <= pd.Timestamp(now)]                  # only what ISO had published by now
+    newest = iso.sort_values("issued_at_utc").drop_duplicates("target_hour_utc", keep="last")
+    iso_mw = pd.to_numeric(newest.set_index("target_hour_utc")["isone_forecast_mw"], errors="coerce").reindex(targets).to_numpy(float)
+    ok = np.isfinite(iso_mw)
+    blended = expected.copy()
+    blended[ok] = (1 - weight) * expected[ok] + weight * iso_mw[ok]
+    shift = blended - expected
+    return low + shift, blended, high + shift, {"iso_hours_blended": int(ok.sum()), "iso_blend_weight": weight}
 
 def run_once(dry_run: bool = False) -> dict:
     bucket = storage.Client(project=PROJECT_ID).bucket(GCS_BUCKET)
@@ -302,6 +321,13 @@ def run_once(dry_run: bool = False) -> dict:
     if low is None:
         low = np.full(len(preds), np.nan)
         high = np.full(len(preds), np.nan)
+        iso_info = {}
+        try:                         # Final project: blend toward ISO's forecast (model_card.json: "iso_blend_weight", 0 = off)
+          iso_weight = float(card.get("iso_blend_weight", 0) or 0)
+          if iso_weight > 0 and range_method != "error":
+            low, preds, high, iso_info = iso_blend(bucket, iso_weight, targets, now, low, preds, high)
+        except Exception as err:     # never costs you the forecast: you keep your own numbers
+          iso_info = {"iso_blend_error": str(err)[:200]}
     out = pd.DataFrame({"issued_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "target_hour_utc": targets.strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "lead_hours": np.arange(1, HOURS_AHEAD + 1),
@@ -318,6 +344,7 @@ def run_once(dry_run: bool = False) -> dict:
                "range_error": range_error,
                "filled_weather_values": filled_weather, "filled_load_values": filled_load}
     summary.update(pool_info)
+    summary.update(iso_info)
     if dry_run:
         summary["dry_run"] = True
         return summary
