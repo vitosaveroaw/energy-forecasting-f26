@@ -321,13 +321,13 @@ def run_once(dry_run: bool = False) -> dict:
     if low is None:
         low = np.full(len(preds), np.nan)
         high = np.full(len(preds), np.nan)
-        iso_info = {}
-        try:                         # Final project: blend toward ISO's forecast (model_card.json: "iso_blend_weight", 0 = off)
-          iso_weight = float(card.get("iso_blend_weight", 0) or 0)
-          if iso_weight > 0 and range_method != "error":
-            low, preds, high, iso_info = iso_blend(bucket, iso_weight, targets, now, low, preds, high)
-        except Exception as err:     # never costs you the forecast: you keep your own numbers
-          iso_info = {"iso_blend_error": str(err)[:200]}
+    iso_info = {}
+    try:                         # Final project: blend toward ISO's forecast (model_card.json: "iso_blend_weight", 0 = off)
+      iso_weight = float(card.get("iso_blend_weight", 0) or 0)
+      if iso_weight > 0 and range_method != "error":
+        low, preds, high, iso_info = iso_blend(bucket, iso_weight, targets, now, low, preds, high)
+    except Exception as err:     # never costs you the forecast: you keep your own numbers
+      iso_info = {"iso_blend_error": str(err)[:200]}
     out = pd.DataFrame({"issued_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "target_hour_utc": targets.strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "lead_hours": np.arange(1, HOURS_AHEAD + 1),
